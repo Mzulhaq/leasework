@@ -152,6 +152,18 @@ class Database:
             conn.execute("SELECT id FROM jobs LIMIT 1").fetchone()
         return {"status": "ok", "schema_version": 1}
 
+    def metrics(self):
+        with self._tx() as conn:
+            counts = dict.fromkeys(STATES, 0)
+            attempts = 0
+            for row in conn.execute(
+                "SELECT state,COUNT(*) AS n,SUM(attempts) AS a FROM jobs GROUP BY state"
+            ):
+                counts[row["state"]] = row["n"]
+                attempts += row["a"]
+            events = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+            return {"jobs": counts, "attempts": attempts, "events": events}
+
     def _event(self, conn, job_id, attempt, event, now, code=None):
         conn.execute(
             "INSERT INTO events(job_id,attempt,event,code,at_ms) VALUES(?,?,?,?,?)",

@@ -71,4 +71,18 @@ def create_app(db):
     def get_job(job_id: str):
         return db.get(job_id)
 
+    @app.get("/v1/jobs/{job_id}/events")
+    def events(job_id: str):
+        return db.events(job_id)
+
+    @app.get("/v1/metrics")
+    def metrics():
+        return db.metrics()
+
+    @app.post("/v1/jobs/{job_id}/cancel")
+    async def cancel(job_id: str, request: Request):
+        if await read_json(request) != {}:
+            raise DomainError(422, "empty_object_required")
+        return await run_in_threadpool(db.cancel, job_id)
+
     return app
