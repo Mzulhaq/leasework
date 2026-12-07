@@ -37,6 +37,25 @@ class DomainError(Exception):
         self.status, self.code = status, code
 
 
+def _integer(value, low, high, code):
+    if type(value) is not int or not low <= value <= high:
+        raise DomainError(422, code)
+
+
+def _result(value):
+    if not isinstance(value, dict) or set(value) != {"count", "sum", "min", "max"}:
+        raise DomainError(422, "invalid_result")
+    if any(type(number) is not int for number in value.values()):
+        raise DomainError(422, "invalid_result")
+    if not (
+        1 <= value["count"] <= 1000
+        and -1_000_000 <= value["min"] <= value["max"] <= 1_000_000
+        and value["count"] * value["min"] <= value["sum"] <= value["count"] * value["max"]
+    ):
+        raise DomainError(422, "invalid_result")
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
 def normalize(payload):
     if not isinstance(payload, dict) or set(payload) - {"kind", "values", "max_attempts"}:
         raise DomainError(422, "invalid_job")
@@ -166,3 +185,130 @@ class Database:
             if row is None:
                 raise DomainError(404, "job_not_found")
             return _view(row)
+
+    def events(self, job_id):
+        _identifier(job_id)
+        with self._tx() as conn:
+            if conn.execute("SELECT 1 FROM jobs WHERE id=?", (job_id,)).fetchone() is None:
+                raise DomainError(404, "job_not_found")
+            # At most 12 transitions are possible with the five-attempt limit.
+            return [
+                dict(row)
+                for row in conn.execute(
+                    "SELECT id,attempt,event,code,at_ms FROM events "
+                    "WHERE job_id=? ORDER BY id LIMIT 100",
+                    (job_id,),
+                )
+            ]
+
+    def claim(self, lease_ms=10_000):
+        _integer(lease_ms, 1000, 60_000, "invalid_lease_duration")
+        with self._tx(write=True) as conn:
+            now = self._now(conn)
+            row = conn.execute(
+                """SELECT * FROM jobs WHERE state='queued' AND available_at_ms<=?
+                AND attempts<max_attempts ORDER BY created_at_ms,id LIMIT 1""",
+                (now,),
+            ).fetchone()
+            if row is None:
+                return None
+            token = uuid4().hex
+            conn.execute(
+                """UPDATE jobs SET state='running',attempts=attempts+1,
+                lease_token=?,lease_until_ms=?,updated_at_ms=?,error_code=NULL WHERE id=?""",
+                (token, now + lease_ms, now, row["id"]),
+            )
+            self._event(conn, row["id"], row["attempts"] + 1, "claimed", now)
+            leased = conn.execute("SELECT * FROM jobs WHERE id=?", (row["id"],)).fetchone()
+            return _view(leased) | {"lease_token": token}
+
+    def _leased(self, conn, job_id, token, now):
+        if not isinstance(job_id, str) or not isinstance(token, str):
+            raise DomainError(409, "lease_lost")
+        row = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+        if (
+            row is None
+            or row["state"] != "running"
+            or row["lease_token"] != token
+            or row["lease_until_ms"] <= now
+        ):
+            raise DomainError(409, "lease_lost")
+        return row
+
+    def heartbeat(self, job_id, token, lease_ms=10_000):
+        _integer(lease_ms, 1000, 60_000, "invalid_lease_duration")
+        with self._tx(write=True) as conn:
+            now = self._now(conn)
+            row = self._leased(conn, job_id, token, now)
+            deadline = max(row["lease_until_ms"], now + lease_ms)
+            conn.execute(
+                "UPDATE jobs SET lease_until_ms=?,updated_at_ms=? WHERE id=?",
+                (deadline, now, job_id),
+            )
+            return deadline
+
+    def complete(self, job_id, token, result):
+        with self._tx(write=True) as conn:
+            now = self._now(conn)
+            row = self._leased(conn, job_id, token, now)
+            encoded = _result(result)
+            conn.execute(
+                """UPDATE jobs SET state='succeeded',result_json=?,lease_token=NULL,
+                lease_until_ms=NULL,error_code=NULL,updated_at_ms=? WHERE id=?""",
+                (encoded, now, job_id),
+            )
+            self._event(conn, job_id, row["attempts"], "succeeded", now)
+            return _view(conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone())
+
+    def _release(self, conn, row, now, code):
+        dead = row["attempts"] >= row["max_attempts"]
+        state = "dead" if dead else "queued"
+        delay = 0 if dead else min(2000, 250 * 2 ** (row["attempts"] - 1))
+        conn.execute(
+            """UPDATE jobs SET state=?,available_at_ms=?,lease_token=NULL,
+            lease_until_ms=NULL,error_code=?,updated_at_ms=? WHERE id=?""",
+            (state, now + delay, code, now, row["id"]),
+        )
+        self._event(conn, row["id"], row["attempts"], "dead" if dead else "requeued", now, code)
+        return state
+
+    def fail(self, job_id, token):
+        with self._tx(write=True) as conn:
+            now = self._now(conn)
+            row = self._leased(conn, job_id, token, now)
+            self._release(conn, row, now, "handler_error")
+            return _view(conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone())
+
+    def recover(self, limit=100):
+        _integer(limit, 1, 100, "invalid_limit")
+        counts = {"requeued": 0, "dead": 0}
+        with self._tx(write=True) as conn:
+            now = self._now(conn)
+            rows = conn.execute(
+                """SELECT * FROM jobs WHERE state='running' AND lease_until_ms<=?
+                ORDER BY lease_until_ms,id LIMIT ?""",
+                (now, limit),
+            ).fetchall()
+            for row in rows:
+                state = self._release(conn, row, now, "lease_expired")
+                counts["dead" if state == "dead" else "requeued"] += 1
+        return counts
+
+    def cancel(self, job_id):
+        _identifier(job_id)
+        with self._tx(write=True) as conn:
+            row = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+            if row is None:
+                raise DomainError(404, "job_not_found")
+            if row["state"] == "cancelled":
+                return _view(row)
+            if row["state"] in ("succeeded", "dead"):
+                raise DomainError(409, "terminal_job")
+            now = self._now(conn)
+            conn.execute(
+                """UPDATE jobs SET state='cancelled',lease_token=NULL,lease_until_ms=NULL,
+                error_code=NULL,updated_at_ms=? WHERE id=?""",
+                (now, job_id),
+            )
+            self._event(conn, job_id, row["attempts"], "cancelled", now)
+            return _view(conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone())
