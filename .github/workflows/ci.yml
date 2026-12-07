@@ -27,3 +27,11 @@ jobs:
       - run: python -m ruff check .
       - run: python -m ruff format --check .
       - run: python -m pytest --cov=leasework --cov-report=term-missing
+      - run: python scripts/demo.py
+      - run: python -m build
+  container:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - run: docker build -t leasework .
+      - run: docker run --rm --network none leasework

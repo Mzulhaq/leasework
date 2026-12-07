@@ -1,4 +1,5 @@
 .venv/
+.verify/
 __pycache__/
 *.py[cod]
 .pytest_cache/

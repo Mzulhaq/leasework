@@ -1,0 +1,5 @@
+include requirements.lock requirements-runtime.lock Dockerfile .dockerignore .env.example
+recursive-include scripts *.py
+recursive-include tests *.py
+recursive-include docs *.md
+recursive-include examples *.json

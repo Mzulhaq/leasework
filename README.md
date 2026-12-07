@@ -1,6 +1,8 @@
 # LeaseWork
 
-**In progress — worker integration milestone.** A small background-job service exploring expiring worker leases and stale-worker fencing. Durable admission, leases, retries, recovery, cancellation, a bounded CLI worker and HTTP observability are implemented. The executable crash demo and distribution/container verification are next. See [design](docs/design.md).
+**Release candidate — local implementation verified; final distribution and container checks in progress.** LeaseWork is a small background-job service demonstrating expiring worker leases and stale-worker fencing. An old worker cannot publish after recovery or cancellation changes ownership. It is a local teaching project with synthetic inputs, not a production queue. See [design](docs/design.md).
+
+## Setup and real crash demo
 
 Python 3.11 or 3.13. From the repository root:
 
@@ -11,18 +13,31 @@ python -m venv .venv
 python -m pip install -r requirements.lock
 python -m pip install --no-deps -e .
 python -m pip check
-leasework serve
+python scripts/demo.py
 ```
 
-The server binds127.0.0.1:8000, using leasework.db. Set LEASEWORK_DATABASE or pass `--database PATH` before the subcommand. `.env.example` is a guide, not automatically loaded. There is no authentication: use loopback only. `GET /health` checks schema/connectivity. `POST /v1/jobs` accepts `{"kind":"summary","values":[3,1,2],"max_attempts":3}` with `Idempotency-Key: sample-1`; a new job returns201, replay200, changed payload409. `GET /v1/jobs/{id}` reads its public state. The same key stays associated with its job indefinitely.
+The demo starts a real loopback HTTP server and worker subprocesses against a temporary SQLite database. One child commits a claim and exits abruptly with code 7; the demo waits for actual lease expiry, recovers the job and rejects that child's obsolete result. Explicit synthetic handler failures exercise retry and dead paths. It also cancels running work and verifies that its result is rejected. All processes, sockets and temporary files are cleaned up. No external network access is needed after installation.
+
+Observed outcomes: five jobs, five submission replays, eight total attempts, three successes, one dead job, one cancellation, two stale-result rejections and 21 transition events. These are fixed correctness scenarios, not throughput or production-impact measurements. The demo uses real database time, not an injected clock. Lease tokens travel over a captured private child-process pipe for the fencing check; they are not printed or persisted outside the temporary database.
+
+To explore a persistent local queue, run `leasework serve` in one terminal. The server binds `127.0.0.1:8000`, using `leasework.db`. Set `LEASEWORK_DATABASE` or pass `--database PATH` before the subcommand. `.env.example` is a guide, not automatically loaded. There is no authentication: use loopback only. In another terminal:
+
+```bash
+# Windows PowerShell: use curl.exe instead of curl.
+curl -H "Content-Type: application/json" -H "Idempotency-Key: example-1" --data-binary @examples/job.json http://127.0.0.1:8000/v1/jobs
+leasework work --max-jobs 10 --lease-seconds 10
+```
+
+`GET /health` checks schema/connectivity. `POST /v1/jobs` accepts `{"kind":"summary","values":[3,1,2],"max_attempts":3}` with an Idempotency-Key; a new job returns 201, replay 200, changed payload 409. `GET /v1/jobs/{id}` reads its public state and result. The same key stays associated with its job indefinitely. A new key represents a new logical job. Route metadata appears at `/docs`, but the manually streamed parser does not generate Swagger request-body forms.
 
 ```bash
 python -m pytest -q
 python -m ruff check .
 python -m ruff format --check .
+python -m build
 ```
 
-Tests use temporary databases. No external services or private data are required. Substantial AI assistance is used; review and understand the project before adapting it for your resume. Code and synthetic examples are MIT licensed.
+Tests use temporary databases. On PowerShell with restricted activation, invoke `.\.venv\Scripts\python.exe` and `.\.venv\Scripts\leasework.exe` directly. On Linux/macOS their paths are `.venv/bin/python` and `.venv/bin/leasework`. No external services or private data are required.
 
 ## Lease semantics
 
@@ -44,3 +59,39 @@ leasework recover --limit 100
 The worker recovers a bounded set of expired leases before claiming each job, runs the summary handler outside the transaction, and publishes under its lease. `work` stops on idle or after 1–100 attempts (default 10). A delayed retry may not yet be due, so rerun the worker later; there is no automatic daemon or scheduler. No background heartbeat is started: custom long-running trusted handlers must manage renewal explicitly. Fixed summary jobs compute count, sum, minimum and maximum of bounded integer lists. A handler exception or invalid result becomes a safe `handler_error` classification; exception text is not persisted or printed. Database failures propagate to a generic CLI error instead of silently retrying an uncertain write.
 
 `POST /v1/jobs/{id}/cancel` with JSON `{}` cancels queued/running work. `GET /v1/jobs/{id}/events` returns transition metadata without tokens. `GET /v1/metrics` returns one snapshot of state counts, total attempts and event count. Heartbeats update the lease but do not create unbounded event history. The APIs are local and unauthenticated; any local client with access can read or cancel a job.
+
+## Architecture and tradeoffs
+
+```mermaid
+flowchart LR
+    A[Validated HTTP submission] --> Q[(Durable queued job)]
+    Q --> C[Short transaction: claim and new token]
+    C --> W[Handler runs outside transaction]
+    W --> F[Check current token and deadline]
+    F --> R[Commit result plus event]
+    C --> X[Crash or expired lease]
+    X --> B[Recovery: backoff or dead state]
+    B --> Q
+    K[Cancellation] --> F
+```
+
+- SQLite keeps setup small and coordinates processes on one host. `BEGIN IMMEDIATE` serializes writers; a 5-second busy timeout bounds lock waiting. This is not a multi-host database or a PostgreSQL implementation. The default rollback journal is retained. See [SQLite transaction documentation](https://www.sqlite.org/lang_transaction.html).
+- Explicit read transactions give metrics a consistent snapshot. Every job transition and event insert is atomic. Tests use a SQLite abort trigger to prove rollback rather than only mocking an API call.
+- Millisecond database wall time drives leases and backoff. Clock jumps can extend or shorten effective ownership. There is no distributed-clock guarantee or monotonic time persisted across processes.
+- Idempotency keys and all jobs/events are retained without pruning. Queue growth increases storage and query cost; no fairness, starvation or throughput guarantee is claimed. Oldest due queued jobs are selected by creation time and ID.
+- Result fencing protects this database. A lost response after a successful commit can leave a worker uncertain; inspect the persisted job instead of assuming execution did not happen. Cancellation cannot undo external effects or forcibly interrupt a handler.
+
+## Packaging and limits
+
+```bash
+docker build -t leasework .
+docker run --rm --network none leasework
+```
+
+Docker is optional locally. The image runs the demo as nonroot UID 10001, with external networking disabled in CI. Runtime dependencies are pinned separately from development dependencies. The wheel contains the library and CLI; the source archive includes scripts, tests, examples and docs. [Validation evidence](docs/validation.md) records actual environments and outcomes.
+
+Accepted input is deliberately small: only `kind=summary`, 1–1,000 integer values in ±1,000,000, and max_attempts 1–5. Booleans, extra fields, duplicate keys, nonfinite JSON and invalid UTF-8 are rejected; streamed HTTP bodies are capped at 16 KiB. A request cannot choose code, URLs or file paths. The result shape is bounded integer statistics. This is not an arbitrary-code execution service.
+
+There is no authentication, rate limiter, TLS endpoint, deployment, scheduler, auto-renewing long-job worker, manual dead-job reset, or PostgreSQL backend. Use a local disk, one host, and a trusted operator. Schema versions fail closed; initialize a new database once before starting workers, with no migration or simultaneous-initialization guarantee. The bounded worker must be rerun by the operator or an external supervisor. The provided CLI disables access logs and uses generic diagnostics; external infrastructure may log differently.
+
+The [interview guide](docs/interview-guide.md) provides a walkthrough, answer notes, resume drafts and a priority exercise. [Career fit](docs/career-fit.md) records current employer skill references and their limits. Substantial AI assistance contributed to design, implementation, tests, documentation and review. Describe your own contributions after reviewing and understanding the work. No unaided authorship, employment experience, production traffic or business impact is claimed. Code and synthetic examples are MIT licensed.
