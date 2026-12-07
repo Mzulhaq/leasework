@@ -42,9 +42,16 @@ python scripts/demo.py
 
 ## Remote checks
 
-The first three milestone CI runs passed on Linux Python 3.11/3.13 and Windows Python 3.11. The demo/packaging milestone adds the standalone demo, distribution build and a Docker job. Its remote results are pending in this release candidate.
+The first three milestone CI runs passed on Linux Python 3.11/3.13 and Windows Python 3.11. The demo/packaging implementation commit [`8b03f0c`](https://github.com/Mzulhaq/leasework/commit/8b03f0c79af3d1768ec0b326d9346c4c4f098383) passed all four jobs in [CI run 47840456718](https://github.com/Mzulhaq/leasework/actions/runs/47840456718):
 
-Docker is unavailable on the local Windows host. No local container-success claim is made; the claimed build/run commands must pass in GitHub Actions before this weekly project is marked complete:
+- Linux Python 3.11: dependencies, Ruff, tests, standalone demo and distribution build.
+- Linux Python 3.13: the same checks.
+- Windows Python 3.11: the same checks.
+- Docker: image build and real HTTP/crash demo as nonroot with external networking disabled.
+
+The final documentation commit runs the same complete workflow. Its exact commit/result is verified in the local portfolio ledger before completion; the [Actions page](https://github.com/Mzulhaq/leasework/actions/workflows/ci.yml) retains every milestone run.
+
+Docker is unavailable on the local Windows host. These build/run commands passed in the GitHub Actions container job; no local container-success claim is made:
 
 ```text
 docker build -t leasework .

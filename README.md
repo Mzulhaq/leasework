@@ -1,6 +1,6 @@
 # LeaseWork
 
-**Release candidate — local implementation verified; final distribution and container checks in progress.** LeaseWork is a small background-job service demonstrating expiring worker leases and stale-worker fencing. An old worker cannot publish after recovery or cancellation changes ownership. It is a local teaching project with synthetic inputs, not a production queue. See [design](docs/design.md).
+**Verified December 7, 2026:** 62 tests, Linux/Windows CI and the nonroot Docker demo passed. LeaseWork is a small background-job service demonstrating expiring worker leases and stale-worker fencing. An old worker cannot publish after recovery or cancellation changes ownership. It is a local teaching project with synthetic inputs, not a production queue. See [design](docs/design.md) and [verification evidence](docs/validation.md).
 
 ## Setup and real crash demo
 
